@@ -18,24 +18,30 @@ required-features = ["bin-dependencies"]
 [features]
 default = ["bin-dependencies"]
 serialport = ["dep:serialport"]
-tokio-serial-async = ["dep:tokio-serial", "tokio/time", "tokio/io-util"]
+tokio-serial-async = [
+    "dep:tokio-serial",
+    "dep:tokio",
+    "tokio/macros",
+    "tokio/rt-multi-thread",
+    "tokio/time",
+    "tokio/io-util",
+]
 serde = ["dep:serde"]
 
 bin-dependencies = [
     "dep:anyhow",
-    "serialport",
+    "tokio-serial-async",
     "serde",
     "clap/derive",
     "dep:clap-verbosity-flag",
     "dep:humantime",
     "dep:flexi_logger",
     "dep:chrono",
-    "dep:paho-mqtt",
+    "dep:rumqttc-v4-next",
     "dep:yaml_serde",
-    "dep:ctrlc",
-    "dep:rand",
     "dep:serde_json",
-    "dep:humantime-serde",
+    "tokio/io-std",
+    "tokio/signal",
 ]
 
 [dependencies]
@@ -43,12 +49,12 @@ thiserror = "2"
 log = { version = "0.4" }
 serde = { version = "1", features = ["derive"], optional = true }
 yaml_serde = { version = "0.10", optional = true }
-paho-mqtt = { version = "0.14.0", optional = true, default-features = false, features = [
-    "bundled",
+rumqttc-v4-next = { version = "0.34", optional = true, default-features = false, features = [
+    "use-rustls",
 ] }
 serialport = { version = "4", optional = true }
 tokio-serial = { version = "5", optional = true }
-tokio = { version = "1", default-features = false, optional = true }
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"], optional = true }
 # Requirements for bin
 anyhow = { version = "1", optional = true }
 clap = { version = "4", optional = true }
@@ -56,13 +62,7 @@ clap-verbosity-flag = { version = "3", optional = true }
 humantime = { version = "2", optional = true }
 flexi_logger = { version = "0.32", optional = true }
 chrono = { version = "0.4", features = ["serde"], optional = true }
-rand = { version = "0.10", optional = true }
 serde_json = { version = "1.0", optional = true }
-ctrlc = { version = "3.4", optional = true }
-humantime-serde = { version = "1", optional = true }
-
-[package.metadata.cargo-machete]
-ignored = ["humantime-serde"]
 
 [dev-dependencies]
 tempfile = "3"

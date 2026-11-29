@@ -9,7 +9,7 @@
 //! This crate uses a feature-based system to keep dependencies minimal.
 //! You need to enable the client you want to use.
 //!
-//! - `default`: Enables `bin-dependencies`, which is intended for compiling the `dalybms` command-line tool and pulls in `serialport` and `serde`.
+//! - `default`: Enables `bin-dependencies`, which builds the asynchronous `dalybms` command-line tool.
 //!
 //! ### Client Features
 //! - `serialport`: Enables the **synchronous** client using the `serialport` crate.
@@ -17,7 +17,7 @@
 //!
 //! ### Utility Features
 //! - `serde`: Enables `serde` support for serializing/deserializing data structures.
-//! - `bin-dependencies`: Enables all features required by the `dalybms` binary executable (currently `serialport` and `serde`).
+//! - `bin-dependencies`: Enables the dependencies and asynchronous serial client required by the `dalybms` binary.
 
 /// Contains error types for the library.
 mod error;

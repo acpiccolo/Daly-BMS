@@ -197,6 +197,8 @@ The `dalybms` tool includes a daemon mode for continuous monitoring and data exp
 
 Daemon mode runs persistently, fetching specified metrics from the BMS at regular intervals and outputting them to the console or an MQTT broker.
 
+The CLI uses Tokio async I/O for serial communication and MQTT. MQTT uses the pure-Rust `rumqttc-v4-next` client with Rustls TLS support; the library's separate synchronous serial client remains optional.
+
 ### Command-Line Usage
 
 The basic command to start daemon mode is:
@@ -228,19 +230,11 @@ dalybms daemon [OPTIONS]
     dalybms daemon --output mqtt --interval 5m --metrics all
     ```
 
-    (You would also need an `mqtt.yaml` file in the same directory, for example:)
-    ```yaml
-    # mqtt.yaml
-    uri: "mqtt://localhost:1883"
-    username: "your_username" # Optional
-    password: "your_password" # Optional
-    topic: "dalybms" # Optional
-    client_id: "dalybms_1" # Optional
-    ```
+    Copy `mqtt-example.yaml` to `mqtt.yaml` and adjust the broker settings.
 
 ### MQTT Configuration (mqtt.yaml & Environment Variables)
 
-All MQTT connection parameters are configured through a YAML file. This approach centralizes settings like the broker URL, credentials, topic, QoS, and client ID.
+MQTT is a read-only telemetry publisher by default. Remote commands are disabled unless `allow_control: true` is explicitly set in the MQTT configuration (or `MQTT_ALLOW_CONTROL=true` is provided).
 
 **Path Specification:**
 - Use the `--mqtt-config <PATH>` option to specify the path to your MQTT configuration file. For example:
@@ -249,63 +243,30 @@ All MQTT connection parameters are configured through a YAML file. This approach
   ```
 - If the `--mqtt-config <PATH>` option is **not** provided, the application will attempt to load `mqtt.yaml` from the current working directory.
 
-If the specified configuration file (either via option or the default `mqtt.yaml`) is not found, cannot be read, or is improperly formatted, the program will exit with an error.
+If the specified configuration file is missing, unreadable, or invalid, the program exits with an error. Broker connectivity is handled separately: the daemon keeps running and retries MQTT connections automatically.
 
-**Mandatory Fields:**
-- The `uri` field within the MQTT configuration YAML file is **mandatory**.
+Configuration fields are `host` (defaults to `localhost`), `port` (1883), `tls` (false), optional `username` and `password`, `topic` (`dalybms`), `client_id` (`dalybms`), `qos` (0, 1, or 2; default 0), and `keep_alive_secs` (30). TLS uses Rustls and does not require OpenSSL.
 
-**Configuration Details:**
+The daemon publishes retained QoS 1 messages to `<topic>/availability` (`online` after connecting; `offline` as the MQTT Last Will) and `<topic>/bms_availability` (`unknown` until the first completed BMS query, then `true` or `false`). The device status can be stale whenever `<topic>/availability` is `offline`.
 
-The YAML file allows you to set the following parameters:
-- `uri` (String, Mandatory): URI of the MQTT broker (e.g., "mqtt://localhost:1883").
-- `username` (String, Optional): Username for MQTT broker authentication.
-- `password` (String, Optional): Password for MQTT broker authentication.
-- `topic` (String, Optional): Base MQTT topic. Defaults to "dalybms" if not set.
-- `qos` (Integer, Optional): MQTT Quality of Service level (0, 1, or 2). Defaults to 0 if not set.
-- `client_id` (String, Optional): Client ID for the MQTT connection. If omitted, a random ID (e.g., "dalybms-<random_suffix>") is generated.
-- `operation_timeout` (Duration, Optional): Timeout for MQTT operations (e.g., "10s").
-- `keep_alive_interval` (Duration, Optional): MQTT keep-alive ping interval (e.g., "30s").
-- `auto_reconnect_interval_min` (Duration, Optional): Minimum automatic reconnect backoff interval (e.g., "1s").
-- `auto_reconnect_interval_max` (Duration, Optional): Maximum automatic reconnect backoff interval (e.g., "30s").
+When `allow_control` is enabled, the daemon subscribes to `<topic>/set/#`. Supported commands are `set/poll` with payload `now`, `set/interval` with a duration from `1s` to `1h`, `set/soc` with a number from `0` to `100`, and `set/charge_mosfet` or `set/discharge_mosfet` with payload `true` or `false`. Retained commands are ignored. Results are published as JSON to `<topic>/result`. No reset command is exposed. Use broker authentication and ACLs to restrict access to the control topics; enabling this option allows remote changes to BMS operation.
 
-**Example `mqtt.yaml`:**
-
-```yaml
-# Sample MQTT Configuration for Daly BMS CLI
-
-# URI of the MQTT broker (Mandatory).
-# Example: "mqtt://localhost:1883" or "mqtts://secure-broker.com:8883"
-uri: "mqtt://localhost:1883"
-
-# Username for MQTT broker authentication (optional).
-# username: "your_username"
-
-# Password for MQTT broker authentication (optional).
-# password: "your_password"
-
-# Base MQTT topic to publish data to.
-# Defaults to "dalybms".
-topic: "dalybms"
-
-# MQTT Quality of Service (QoS) level for publishing messages.
-# 0: At most once, 1: At least once, 2: Exactly once.
-# Defaults to 0.
-qos: 0
-
-# Client ID for the MQTT connection (optional).
-# If not provided, a random ID will be generated by the client library.
-# client_id: "dalybms-1"
-```
+The broker and BMS device reconnect independently. BMS reconnection uses an increasing delay capped at 30 seconds; MQTT reconnects are continuously driven by the async event loop.
 
 #### Environment Variables Override
 
 You can also override or specify configuration values via environment variables (useful for containerized environments or avoiding plain-text credentials in configuration files):
 
-* `MQTT_URI`: Overrides `uri`
+* `MQTT_HOST`: Overrides `host`
+* `MQTT_PORT`: Overrides `port`
+* `MQTT_TLS`: Overrides `tls`
 * `MQTT_USERNAME`: Overrides `username`
 * `MQTT_PASSWORD`: Overrides `password`
 * `MQTT_TOPIC`: Overrides `topic`
 * `MQTT_CLIENT_ID`: Overrides `client_id`
+* `MQTT_QOS`: Overrides `qos`
+* `MQTT_KEEP_ALIVE_SECS`: Overrides `keep_alive_secs`
+* `MQTT_ALLOW_CONTROL`: Overrides `allow_control`
 
 ### MQTT Output Formats
 
@@ -431,7 +392,7 @@ async fn main() {
 
 This crate (`dalybms_lib`) uses a feature-based system to manage optional dependencies and client implementations. This allows users to compile only the parts they need.
 
-- **`default`**: Enables `bin-dependencies`, which is intended for compiling the `dalybms` command-line tool.
+- **`default`**: Enables `bin-dependencies`, which builds the asynchronous `dalybms` command-line tool.
 
 ### Client Features
 - **`serialport`**: Enables the **synchronous** client using the `serialport` crate.
@@ -439,7 +400,7 @@ This crate (`dalybms_lib`) uses a feature-based system to manage optional depend
 
 ### Utility Features
 - **`serde`**: Enables `serde` support for serializing/deserializing data structures.
-- **`bin-dependencies`**: Enables all features required by the `dalybms` binary executable (currently `serialport` and `serde`).
+- **`bin-dependencies`**: Enables the async serial client and all dependencies required by the binary.
 
 ## License
 Licensed under either of
