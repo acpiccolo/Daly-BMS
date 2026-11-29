@@ -1,59 +1,27 @@
-# Example MQTT configuration for the Daly BMS telemetry publisher.
-#
-# Copy this file to mqtt.yaml, then adjust the broker address and credentials.
-# By default the daemon only publishes telemetry and availability. Set
-# allow_control to true below to subscribe to the documented control topics.
-
-# Hostname or IP address of the MQTT broker (default: localhost).
-host: "localhost"
-
-# Broker TCP port (default: 1883). For TLS, brokers commonly use port 8883.
+# MQTT configuration for the Daly BMS daemon.
+# Copy this file to mqtt.yaml; values can be overridden by MQTT_* environment variables.
+# Broker defaults: host localhost, port 1883, and TLS disabled.
+host: localhost
 port: 1883
-
-# Enable TLS using Rustls (default: false). No OpenSSL setup is required.
 tls: false
-
-# Optional broker credentials. Leave both commented out for anonymous access.
-# username: "your_username"
-# password: "your_password"
-
-# Base topic for all published messages.
-# Simple format publishes metrics below this topic, for example
-# dalybms/soc/total_voltage. JSON format publishes one document to this topic.
-topic: "dalybms"
-
-# MQTT client identifier. Use a unique value if several instances connect
-# to the same broker.
-client_id: "dalybms"
-
-# Telemetry QoS: 0 (at most once), 1 (at least once), or 2 (exactly once).
-# Availability messages always use retained QoS 1, regardless of this setting.
+# Optional broker credentials.
+# username: mqtt_user
+# password: mqtt_password
+topic: dalybms
+client_id: dalybms
+# Retained status: <topic>/availability and <topic>/device/availability.
+# Retained telemetry: <topic>/state (shared JSON envelope).
+# Telemetry QoS: 0, 1, or 2. Availability always uses retained QoS 1.
 qos: 0
-
-# MQTT keep-alive interval in seconds (default: 30).
+# MQTT keep-alive interval in seconds.
 keep_alive_secs: 30
 
-# Remote commands are disabled by default. When enabled, the daemon subscribes
-# to <topic>/set/#. Commands must not be retained; retained commands are ignored.
+# Optional Daly remote control. Disabled by default.
 allow_control: false
-
-# Available only with allow_control: true:
+# When enabled, commands on <topic>/set/# must not be retained:
 #   set/poll              payload: now
 #   set/interval          payload: duration from 1s through 1h (for example 30s)
 #   set/soc               payload: number from 0 to 100
 #   set/charge_mosfet     payload: true or false
 #   set/discharge_mosfet  payload: true or false
 # Command outcomes are published as JSON to <topic>/result.
-#
-# MQTT_ALLOW_CONTROL can override allow_control, as can MQTT_* environment
-# variables for the other connection settings.
-
-# Each setting can also be overridden with its MQTT_* environment variable,
-# such as MQTT_HOST, MQTT_PORT, MQTT_TLS, MQTT_USERNAME, MQTT_PASSWORD,
-# MQTT_TOPIC, MQTT_CLIENT_ID, MQTT_QOS, MQTT_KEEP_ALIVE_SECS, or
-# MQTT_ALLOW_CONTROL.
-#
-# The daemon publishes retained <topic>/availability (online/offline) and
-# <topic>/bms_availability (unknown/true/false). Treat device availability
-# as stale whenever broker availability is offline. The MQTT client retries
-# broker connections; BMS device reconnects use an increasing delay up to 30s.

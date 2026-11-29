@@ -67,10 +67,19 @@ async fn main() -> Result<()> {
     match args.command {
         commandline::CliCommands::Daemon {
             output,
-            interval,
+            poll_interval,
             metrics,
         } => {
-            daemon::run(device, timeout, delay, retries, output, interval, metrics).await?;
+            daemon::run(
+                device,
+                timeout,
+                delay,
+                retries,
+                output,
+                poll_interval,
+                metrics,
+            )
+            .await?;
         }
         command => {
             let mut bms = daemon::connect_bms(&device, timeout, delay, retries).await?;
@@ -366,7 +375,7 @@ mod tests {
         let cell_temperatures = Some(vec![25, 26]);
 
         let mut data_to_publish_map = serde_json::Map::new();
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = jiff::Timestamp::now().to_string();
         data_to_publish_map.insert("timestamp".to_string(), json!(timestamp));
 
         if let Some(status) = &bms_status {
@@ -413,7 +422,7 @@ mod tests {
         let bms_soc = Some(default_bms_soc());
 
         let mut data_to_publish_map = serde_json::Map::new();
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = jiff::Timestamp::now().to_string();
         data_to_publish_map.insert("timestamp".to_string(), json!(timestamp));
 
         if let Some(status) = &bms_status {
@@ -439,7 +448,7 @@ mod tests {
     #[test]
     fn test_serialize_bms_data_empty() {
         let mut data_to_publish_map = serde_json::Map::new();
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = jiff::Timestamp::now().to_string();
         data_to_publish_map.insert("timestamp".to_string(), json!(timestamp));
         assert_eq!(data_to_publish_map.len(), 1);
         assert!(data_to_publish_map.contains_key("timestamp"));

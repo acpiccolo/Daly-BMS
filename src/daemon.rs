@@ -210,8 +210,9 @@ fn parse_control_message(
     let action = match command {
         "poll" if payload == "now" => ControlAction::PollNow,
         "interval" => {
-            let interval =
-                humantime::parse_duration(payload).context("Invalid interval duration")?;
+            let interval = commandline::parse_duration(payload)
+                .map_err(anyhow::Error::msg)
+                .context("Invalid interval duration")?;
             if !(MIN_CONTROL_INTERVAL..=MAX_CONTROL_INTERVAL).contains(&interval) {
                 bail!("Interval must be between 1s and 1h");
             }
@@ -256,13 +257,7 @@ async fn handle_control_message(
         }
         Ok((command, ControlAction::SetInterval(value))) => {
             *interval = value;
-            (
-                command,
-                Ok(format!(
-                    "Polling interval set to {}",
-                    humantime::format_duration(value)
-                )),
-            )
+            (command, Ok(format!("Polling interval set to {value:?}")))
         }
         Ok((command, action)) => {
             let result = match bms.as_mut() {
@@ -408,85 +403,18 @@ async fn wait_for_next_poll(
     }
 }
 
-fn publish_simple_format(
-    publisher: &mqtt::MqttPublisher,
-    base_topic: &str,
-    metric_name: &str,
-    value: &serde_json::Value,
-) {
-    fn publish_recursive(publisher: &mqtt::MqttPublisher, topic: &str, value: &serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                for (key, value) in map {
-                    publish_recursive(publisher, &format!("{topic}/{key}"), value);
-                }
+fn publish_metrics(publisher: &mqtt::MqttPublisher, fetched: &HashMap<String, FetchedData>) {
+    let mut values = serde_json::Map::new();
+    for (name, value) in fetched {
+        match value.to_json_value() {
+            Ok(value) => {
+                values.insert(name.clone(), value);
             }
-            serde_json::Value::Array(values) => {
-                for (index, value) in values.iter().enumerate() {
-                    publish_recursive(publisher, &format!("{topic}/{index}"), value);
-                }
-            }
-            serde_json::Value::String(value) => {
-                if let Err(error) = publisher.publish(topic, value) {
-                    error!("Failed to publish message to topic {topic}: {error}");
-                }
-            }
-            serde_json::Value::Number(value) => {
-                if let Err(error) = publisher.publish(topic, &value.to_string()) {
-                    error!("Failed to publish message to topic {topic}: {error}");
-                }
-            }
-            serde_json::Value::Bool(value) => {
-                if let Err(error) = publisher.publish(topic, &value.to_string()) {
-                    error!("Failed to publish message to topic {topic}: {error}");
-                }
-            }
-            serde_json::Value::Null => {}
+            Err(error) => error!("Failed to serialize '{name}': {error}"),
         }
     }
-
-    publish_recursive(publisher, &format!("{base_topic}/{metric_name}"), value);
-}
-
-fn publish_metrics(
-    publisher: &mqtt::MqttPublisher,
-    format: &commandline::MqttFormat,
-    fetched: &HashMap<String, FetchedData>,
-) {
-    match format {
-        commandline::MqttFormat::Json => {
-            let mut data = serde_json::Map::new();
-            data.insert(
-                "timestamp".to_owned(),
-                json!(chrono::Utc::now().to_rfc3339()),
-            );
-            for (name, value) in fetched {
-                match value.to_json_value() {
-                    Ok(value) => {
-                        data.insert(name.clone(), value);
-                    }
-                    Err(error) => error!("Failed to serialize '{name}': {error}"),
-                }
-            }
-            if data.len() > 1 {
-                match serde_json::to_string(&data) {
-                    Ok(payload) => {
-                        if let Err(error) = publisher.publish(publisher.topic(), &payload) {
-                            error!("Failed to publish data to MQTT: {error}");
-                        }
-                    }
-                    Err(error) => error!("Failed to serialize data to JSON string: {error}"),
-                }
-            }
-        }
-        commandline::MqttFormat::Simple => {
-            for (name, value) in fetched {
-                match value.to_json_value() {
-                    Ok(value) => publish_simple_format(publisher, publisher.topic(), name, &value),
-                    Err(error) => error!("Failed to serialize '{name}': {error}"),
-                }
-            }
-        }
+    if let Err(error) = publisher.publish_state(&serde_json::Value::Object(values)) {
+        error!("Failed to publish BMS state: {error}");
     }
 }
 
@@ -502,6 +430,9 @@ pub async fn run(
     info!(
         "Starting daemon mode: output={output:?}, interval={interval:?}, metrics={metrics_to_fetch:?}"
     );
+    if interval.is_zero() {
+        bail!("Polling interval must be greater than zero");
+    }
     if !metrics_to_fetch.iter().any(|metric| metric == "all") {
         for metric in &metrics_to_fetch {
             if !ALL_METRICS.contains(&metric.as_str()) {
@@ -608,15 +539,16 @@ pub async fn run(
 
         match &output {
             commandline::DaemonOutput::Console => {
-                println!("--- Data at {} ---", chrono::Local::now().to_rfc3339());
+                let timestamp = jiff::ZonedDateTime::now().strftime("%+").to_string();
+                println!("--- Data at {timestamp} ---");
                 for (name, value) in &fetched {
                     println!("{name}: {}", value.as_debug_string());
                 }
                 println!("--------------------------");
             }
-            commandline::DaemonOutput::Mqtt { format, .. } => {
+            commandline::DaemonOutput::Mqtt { .. } => {
                 if let Some(publisher) = &mqtt_publisher {
-                    publish_metrics(publisher, format, &fetched);
+                    publish_metrics(publisher, &fetched);
                 }
             }
         }
@@ -635,6 +567,9 @@ pub async fn run(
         }
     }
 
+    if let Some(publisher) = mqtt_publisher {
+        publisher.disconnect().await;
+    }
     info!("Daemon stopped cleanly.");
     Ok(())
 }

@@ -208,11 +208,10 @@ dalybms daemon [OPTIONS]
 
 **Daemon Options:**
 
-*   `--output <console|mqtt>`: (Required) Specifies where to send the data.
-    *   `console`: Prints data to the standard output.
-    *   `mqtt`: Publishes data to an MQTT broker. Requires `mqtt.yaml` for configuration.
-*   `--interval <DURATION>`: Sets how often to fetch and report data. This is a duration string like "10s", "1m", "2h30m".
-    *   Default: "10s" (10 seconds).
+*   `console`: Prints data to standard output.
+*   `mqtt`: Publishes data to an MQTT broker. Requires `mqtt.yaml` for configuration.
+*   `--poll-interval <DURATION>`: Sets how often to fetch and report data. This is a duration string like "5s", "1m", "2h30m".
+    *   Default: "5s" (5 seconds).
 *   `--metrics <METRICS>`: A comma-separated list of specific metrics to collect.
     *   Available metrics: `status`, `soc`, `mosfet`, `voltage-range`, `temperature-range`, `cell-voltages`, `cell-temperatures`, `balancing`, `errors`, `all`.
     *   If `all` is included, all available metrics will be fetched.
@@ -222,78 +221,66 @@ dalybms daemon [OPTIONS]
 
 1.  **Console Output:** Fetch SOC and general status every 30 seconds and print to console.
     ```bash
-    dalybms daemon --output console --interval 30s --metrics soc,status
+    dalybms daemon --poll-interval 30s --metrics soc,status console
     ```
 
 2.  **MQTT Output:** Fetch all available metrics every 5 minutes and publish to an MQTT broker (ensure `mqtt.yaml` is configured).
     ```bash
-    dalybms daemon --output mqtt --interval 5m --metrics all
+    dalybms daemon --poll-interval 5m --metrics all mqtt
     ```
 
     Copy `mqtt-example.yaml` to `mqtt.yaml` and adjust the broker settings.
 
-### MQTT Configuration (mqtt.yaml & Environment Variables)
+### MQTT Configuration
 
-MQTT is a read-only telemetry publisher by default. Remote commands are disabled unless `allow_control: true` is explicitly set in the MQTT configuration (or `MQTT_ALLOW_CONTROL=true` is provided).
+Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
+that file from the current directory unless `--mqtt-config <PATH>` is supplied.
+The example shows every shared setting and the optional Daly control setting.
+Invalid configuration is reported as an error. TLS uses Rustls, and the daemon
+keeps running if the broker is unavailable.
 
-**Path Specification:**
-- Use the `--mqtt-config <PATH>` option to specify the path to your MQTT configuration file. For example:
-  ```sh
-  dalybms daemon mqtt --mqtt-config /path/to/your/mqtt.yaml
-  ```
-- If the `--mqtt-config <PATH>` option is **not** provided, the application will attempt to load `mqtt.yaml` from the current working directory.
+The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
+optional `username` and `password`, `topic` (`dalybms`), `client_id`
+(`dalybms`), `qos` (`0`, `1`, or `2`; default `0`), and `keep_alive_secs`
+(`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`,
+`MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`,
+and `MQTT_KEEP_ALIVE_SECS`.
 
-If the specified configuration file is missing, unreadable, or invalid, the program exits with an error. Broker connectivity is handled separately: the daemon keeps running and retries MQTT connections automatically.
+All five device daemons use the same retained MQTT contract:
 
-Configuration fields are `host` (defaults to `localhost`), `port` (1883), `tls` (false), optional `username` and `password`, `topic` (`dalybms`), `client_id` (`dalybms`), `qos` (0, 1, or 2; default 0), and `keep_alive_secs` (30). TLS uses Rustls and does not require OpenSSL.
+- `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
+  `offline` is also the MQTT Last Will.
+- `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
+  retained at QoS 1.
+- `<topic>/state`: retained at the configured telemetry QoS, with a JSON
+  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
+  `values`.
 
-The daemon publishes retained QoS 1 messages to `<topic>/availability` (`online` after connecting; `offline` as the MQTT Last Will) and `<topic>/bms_availability` (`unknown` until the first completed BMS query, then `true` or `false`). The device status can be stale whenever `<topic>/availability` is `offline`.
+Example envelope shape (`values` contains device-specific readings):
 
-When `allow_control` is enabled, the daemon subscribes to `<topic>/set/#`. Supported commands are `set/poll` with payload `now`, `set/interval` with a duration from `1s` to `1h`, `set/soc` with a number from `0` to `100`, and `set/charge_mosfet` or `set/discharge_mosfet` with payload `true` or `false`. Retained commands are ignored. Results are published as JSON to `<topic>/result`. No reset command is exposed. Use broker authentication and ACLs to restrict access to the control topics; enabling this option allows remote changes to BMS operation.
+```json
+{
+  "schema_version": 1,
+  "device": "daly_bms",
+  "timestamp_unix_ms": 1730000000000,
+  "values": {}
+}
+```
 
-The broker and BMS device reconnect independently. BMS reconnection uses an increasing delay capped at 30 seconds; MQTT reconnects are continuously driven by the async event loop.
+The Daly `values` object contains the selected metrics. This replaces the old
+per-metric topics and selectable output formats; migrate consumers to
+`<topic>/state`. Device status may be stale while daemon availability is
+`offline`. Hardware reconnection uses exponential backoff capped at 30 seconds.
 
-#### Environment Variables Override
+#### Device-Specific MQTT Behavior
 
-You can also override or specify configuration values via environment variables (useful for containerized environments or avoiding plain-text credentials in configuration files):
-
-* `MQTT_HOST`: Overrides `host`
-* `MQTT_PORT`: Overrides `port`
-* `MQTT_TLS`: Overrides `tls`
-* `MQTT_USERNAME`: Overrides `username`
-* `MQTT_PASSWORD`: Overrides `password`
-* `MQTT_TOPIC`: Overrides `topic`
-* `MQTT_CLIENT_ID`: Overrides `client_id`
-* `MQTT_QOS`: Overrides `qos`
-* `MQTT_KEEP_ALIVE_SECS`: Overrides `keep_alive_secs`
-* `MQTT_ALLOW_CONTROL`: Overrides `allow_control`
-
-### MQTT Output Formats
-
-When using MQTT, you can specify the output format using the `--format` option:
-
-*   `--format simple` (Default): Publishes each data point as a separate value on a sub-topic. This is ideal for systems that expect simple key-value pairs (e.g., Home Assistant MQTT sensors).
-    ```bash
-    dalybms daemon --output mqtt --format simple --metrics all
-    ```
-    Example messages published:
-    - Topic: `dalybms/soc/total_voltage`, Payload: `53.6`
-    - Topic: `dalybms/soc/current`, Payload: `0.0`
-    - Topic: `dalybms/soc/soc_percent`, Payload: `87.5`
-    - Topic: `dalybms/status/cells`, Payload: `16`
-
-*   `--format json`: Publishes a single JSON payload to the base topic. This is useful for integrations that can parse complex JSON objects.
-    ```bash
-    dalybms daemon --output mqtt --format json --metrics all
-    ```
-    Example payload on topic `dalybms`:
-    ```json
-    {
-      "timestamp": "2023-10-27T10:00:00Z",
-      "soc": {"total_voltage": 53.6, "current": 0.0, "soc_percent": 87.5},
-      "status": {"cells": 16, "temperature_sensors": 2, ...}
-    }
-    ```
+Remote commands are disabled by default. Set `allow_control: true` (or
+`MQTT_ALLOW_CONTROL=true`) to subscribe to `<topic>/set/#`. Supported commands
+are `set/poll` (`now`), `set/interval` (1 second to 1 hour), `set/soc` (0 to 100),
+and `set/charge_mosfet` or `set/discharge_mosfet` (`true`/`false`). Retained
+commands are ignored and results are published as JSON to `<topic>/result`.
+No reset command is exposed. Use broker authentication and ACLs to restrict
+access; enabling control allows remote changes to BMS operation.
 
 ## Library Usage
 
