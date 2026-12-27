@@ -208,69 +208,70 @@ dalybms daemon [OPTIONS]
 
 **Daemon Options:**
 
-*   `console`: Prints data to standard output.
-*   `mqtt`: Publishes data to an MQTT broker. Requires `mqtt.yaml` for configuration.
+*   `--output-mode <MODE>`: Selects `console` or `mqtt` output; defaults to `config.yml`.
 *   `--poll-interval <DURATION>`: Sets how often to fetch and report data. This is a duration string like "5s", "1m", "2h30m".
     *   Default: "5s" (5 seconds).
 *   `--metrics <METRICS>`: A comma-separated list of specific metrics to collect.
-    *   Available metrics: `status`, `soc`, `mosfet`, `voltage-range`, `temperature-range`, `cell-voltages`, `cell-temperatures`, `balancing`, `errors`, `all`.
+    *   Available metrics: `status`, `soc`, `mosfet`, `voltage-range`, `temperature-range`, `cell-voltages`, `cell-temperatures`, `balancing`, `errors`, `rated-capacity`, `battery-info`, `battery-code`, `battery-stat`, `bms-config`, `rtc`, `software-version`, `hardware-version`, `all`.
     *   If `all` is included, all available metrics will be fetched.
-    *   Default: "soc,status".
+    *   Default: "status,soc".
 
 ### Daemon Mode Examples
 
 1.  **Console Output:** Fetch SOC and general status every 30 seconds and print to console.
     ```bash
-    dalybms daemon --poll-interval 30s --metrics soc,status console
+    dalybms daemon --poll-interval 30s --metrics soc,status --output-mode console
     ```
 
-2.  **MQTT Output:** Fetch all available metrics every 5 minutes and publish to an MQTT broker (ensure `mqtt.yaml` is configured).
+2.  **MQTT Output:** Fetch all available metrics every 5 minutes and publish to an MQTT broker.
     ```bash
-    dalybms daemon --poll-interval 5m --metrics all mqtt
+    dalybms daemon --poll-interval 5m --metrics all --output-mode mqtt
     ```
 
-    Copy `mqtt-example.yaml` to `mqtt.yaml` and adjust the broker settings.
+Use `--format json` or `--format individual` to select JSON or individual
+values. Console individual mode prints one metric/value per line; MQTT
+individual mode publishes leaves under `<topic>/<metric>/<field>` (or
+`<topic>/<metric>` for a scalar metric), retained at the configured telemetry
+QoS.
 
-### MQTT Configuration
+### Configuration
 
-Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
-that file from the current directory unless `--mqtt-config <PATH>` is supplied.
-The example shows every shared setting and the optional Daly control setting.
-Invalid configuration is reported as an error. TLS uses Rustls, and the daemon
-keeps running if the broker is unavailable.
+Configuration is provided by the tracked [`config.yml`](./config.yml). The file
+contains `connection`, `daemon`, `output`, and `mqtt` sections. Invalid
+configuration is reported as an error. TLS uses Rustls, and the daemon keeps
+running if the broker is unavailable.
 
-The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
-optional `username` and `password`, `topic` (`dalybms`), `client_id`
-(`dalybms`), `qos` (`0`, `1`, or `2`; default `0`), and `keep_alive_secs`
-(`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`,
-`MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`,
-and `MQTT_KEEP_ALIVE_SECS`.
+The shared MQTT settings are `host` (`localhost`), `port` (`1883`), `tls`
+(`false`), optional `username` and `password`, `topic` (`dalybms`), `client_id`
+(`dalybms`), `qos` (`0`, `1`, or `2`; default `0`), and `keep_alive` (`30s`).
+Environment overrides are `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`, `MQTT_USERNAME`,
+`MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`, `MQTT_KEEP_ALIVE`,
+`MQTT_KEEP_ALIVE_SECS`, and `MQTT_ALLOW_CONTROL`.
 
-All five device daemons use the same retained MQTT contract:
+All five device daemons use the same retained MQTT availability topics. When
+JSON format is selected, they publish the shared retained state envelope:
 
 - `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
   `offline` is also the MQTT Last Will.
 - `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
   retained at QoS 1.
 - `<topic>/state`: retained at the configured telemetry QoS, with a JSON
-  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
-  `values`.
+  envelope containing `device`, `timestamp_unix_ms`, and `values`.
 
 Example envelope shape (`values` contains device-specific readings):
 
 ```json
 {
-  "schema_version": 1,
   "device": "daly_bms",
   "timestamp_unix_ms": 1730000000000,
   "values": {}
 }
 ```
 
-The Daly `values` object contains the selected metrics. This replaces the old
-per-metric topics and selectable output formats; migrate consumers to
-`<topic>/state`. Device status may be stale while daemon availability is
-`offline`. Hardware reconnection uses exponential backoff capped at 30 seconds.
+The Daly `values` object contains the selected metrics. JSON mode publishes it
+to `<topic>/state`; individual mode publishes each selected metric/value on its
+own topic. Device status may be stale while daemon availability is `offline`.
+Hardware reconnection uses exponential backoff capped at 30 seconds.
 
 #### Device-Specific MQTT Behavior
 

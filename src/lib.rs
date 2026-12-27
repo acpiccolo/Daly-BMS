@@ -23,6 +23,9 @@
 mod error;
 /// Defines the communication protocol for Daly BMS.
 pub mod protocol;
+/// Defines MQTT telemetry payloads for Daly BMS.
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
 
 pub use error::Error;
 

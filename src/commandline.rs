@@ -1,6 +1,8 @@
-use crate::mqtt;
+use crate::config::DEFAULT_CONFIG_FILE;
 use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
+pub use device_daemon_core::service_cli::ServiceAction;
+pub use device_daemon_core::{OutputFormat, OutputMode};
 use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
 use std::time::Duration;
 
@@ -37,14 +39,6 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         .parse(s)
         .map_err(|error| error.to_string())?;
     Duration::try_from(parsed).map_err(|error| error.to_string())
-}
-
-fn default_device_name() -> String {
-    if cfg!(target_os = "windows") {
-        String::from("COM1")
-    } else {
-        String::from("/dev/ttyUSB0")
-    }
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -116,27 +110,23 @@ pub enum CliCommands {
     },
     /// Run in daemon mode, periodically fetching and outputting metrics
     Daemon {
-        /// Output destination for metrics
-        #[command(subcommand)]
-        output: DaemonOutput,
-        /// Polling interval for metrics (e.g., "5s", "1m")
-        #[clap(long, short, value_parser = parse_duration, default_value = "5s")]
-        poll_interval: Duration,
-        /// Comma-separated list of metrics to fetch (e.g., status,soc,voltages,temperatures or all)
-        #[clap(long, short, use_value_delimiter = true, default_value = "status,soc")]
-        metrics: Vec<String>,
+        /// Console or MQTT output; defaults to config.yml.
+        #[clap(long, value_enum)]
+        output_mode: Option<OutputMode>,
+        /// Polling interval for metrics (e.g., "5s", "1m"); defaults to config.yml.
+        #[clap(long, short, value_parser = parse_duration)]
+        poll_interval: Option<Duration>,
+        /// Output as a JSON document or as individual values/topics; defaults to config.yml.
+        #[clap(long, value_enum)]
+        format: Option<OutputFormat>,
+        /// Comma-separated list of metrics to fetch (e.g., status,soc,voltages,temperatures or all); defaults to config.yml.
+        #[clap(long, short, use_value_delimiter = true)]
+        metrics: Option<Vec<String>>,
     },
-}
-
-#[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum DaemonOutput {
-    /// Continuously read metrics and print them to the standard output (console).
-    Console,
-    /// Continuously read metrics and publish them to an MQTT broker.
-    Mqtt {
-        /// The configuration file for the MQTT broker
-        #[arg(long = "mqtt-config", visible_alias = "config-file", default_value_t = mqtt::MqttConfig::DEFAULT_CONFIG_FILE.to_string())]
-        config_file: String,
+    /// Manage an operating-system service for this configuration.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
 }
 
@@ -147,30 +137,33 @@ const fn about_text() -> &'static str {
 #[derive(Parser, Debug)]
 #[command(version, about=about_text(), long_about = None)]
 pub struct CliArgs {
+    /// Path to the combined YAML configuration file.
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_FILE)]
+    pub config: String,
+
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,
 
-    /// Serial port device path (e.g., /dev/ttyUSB0 on Linux, COM1 on Windows)
-    #[arg(short, long, default_value_t = default_device_name())]
-    pub device: String,
+    /// Serial port device path; defaults to config.yml.
+    #[arg(short, long)]
+    pub device: Option<String>,
 
     #[command(subcommand)]
     pub command: CliCommands,
 
     // Some BMS (e.g. the Daly active balancer) start replying to a cell voltages request only after ~300ms
-    /// Timeout for serial I/O operations (e.g., "500ms", "1s", "2s 500ms")
-    #[arg(value_parser = parse_duration, long, default_value = "1s")]
-    pub timeout: Duration,
+    /// Timeout for serial I/O operations; defaults to config.yml.
+    #[arg(value_parser = parse_duration, long)]
+    pub timeout: Option<Duration>,
 
     // Some USB - RS485 dongles requires at least 10ms to switch between TX and RX, so use a save delay between frames
-    /// Delay between sending multiple commands to the BMS (e.g., "50ms", "100ms")
-    /// (useful for some serial adapters that need time to switch between TX/RX)
-    #[arg(value_parser = parse_duration, long, default_value = "15ms")]
-    pub delay: Duration,
+    /// Delay between sending multiple commands to the BMS; defaults to config.yml.
+    #[arg(value_parser = parse_duration, long)]
+    pub delay: Option<Duration>,
 
-    /// Number of retries for failed commands
-    #[arg(long, default_value = "3")]
-    pub retries: u8,
+    /// Number of retries for failed commands; defaults to config.yml.
+    #[arg(long)]
+    pub retries: Option<u8>,
 }
 
 #[cfg(test)]
@@ -192,6 +185,44 @@ mod tests {
         assert_eq!(
             parse_duration("1year").unwrap(),
             Duration::from_secs(31_557_600)
+        );
+    }
+
+    #[test]
+    fn service_status_defaults_to_system_scope_without_a_name() {
+        use device_daemon_core::service_cli::ServiceScope;
+
+        let args = CliArgs::try_parse_from(["dalybms", "service", "status"]).unwrap();
+        let CliCommands::Service {
+            action: ServiceAction::Status(options),
+        } = args.command
+        else {
+            panic!("expected service status command");
+        };
+        assert_eq!(options.scope, ServiceScope::System);
+        assert_eq!(options.name, None);
+    }
+
+    #[test]
+    fn service_actions_and_scopes_map_to_core_types() {
+        use device_daemon_core::service::{
+            ServiceAction as CoreServiceAction, ServiceScope as CoreServiceScope,
+        };
+        use device_daemon_core::service_cli::{ServiceOptions, ServiceScope};
+
+        let options = ServiceOptions {
+            name: Some("dalybms".to_owned()),
+            scope: ServiceScope::User,
+            run_as: None,
+        };
+        let cli_action = ServiceAction::Install(options.clone());
+        let (action, mapped_options) = cli_action.as_core_parts();
+        assert_eq!(action, CoreServiceAction::Install);
+        assert_eq!(mapped_options, &options);
+        assert_eq!(ServiceScope::User.into_core_scope(), CoreServiceScope::User);
+        assert_eq!(
+            ServiceScope::System.into_core_scope(),
+            CoreServiceScope::System
         );
     }
 }

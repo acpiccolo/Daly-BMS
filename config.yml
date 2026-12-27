@@ -1,0 +1,61 @@
+# Complete Daly BMS configuration. CLI options override values in this file.
+
+connection:
+  # Daly BMS uses a serial RS485/UART interface.
+  mode: serial
+  # Serial operation timeout; must be greater than zero.
+  timeout: 1s
+  # Delay between multiple commands; serial mode enforces the protocol minimum.
+  delay: 15ms
+  serial:
+    # Without an override, Linux uses /dev/ttyUSB0 and Windows uses COM1.
+    # Uncomment exactly one only to use a different device:
+    # device: /dev/ttyUSB0
+    # device: COM1
+    # Number of retries for failed commands.
+    retries: 3
+
+daemon:
+  # Poll interval; valid range: 1s..=24h.
+  poll_interval: 5s
+  # Metrics to fetch; use all to fetch every available metric.
+  metrics:
+    - status
+    - soc
+
+output:
+  # Daemon output destination: "console" or "mqtt".
+  mode: console
+  # Output encoding: "json" or individual values/topics.
+  format: json
+
+mqtt:
+  # Broker host; must not be empty.
+  host: localhost
+  # Broker TCP port; valid range: 1..=65535.
+  port: 1883
+  # Enable TLS for the broker connection.
+  tls: false
+  # Optional broker credentials; a password requires a username.
+  # username: mqtt_user
+  # password: mqtt_password
+  # Base topic; must not be empty or contain MQTT wildcards (+ or #).
+  topic: dalybms
+  # MQTT client ID; must not be empty.
+  client_id: dalybms
+  # Telemetry QoS; valid values: 0, 1, or 2. Status uses retained QoS 1.
+  qos: 0
+  # Keep-alive; valid range: whole seconds from 1s to 65535s.
+  keep_alive: 30s
+  # Permit MQTT remote control commands on <topic>/set/#.
+  allow_control: false
+
+# MQTT settings can also be overridden with MQTT_HOST, MQTT_PORT, MQTT_TLS,
+# MQTT_USERNAME, MQTT_PASSWORD, MQTT_TOPIC, MQTT_CLIENT_ID, MQTT_QOS,
+# MQTT_KEEP_ALIVE, MQTT_KEEP_ALIVE_SECS, and MQTT_ALLOW_CONTROL.
+# Remote control commands:
+#   set/poll              payload: now
+#   set/interval          payload: duration from 1s through 1h (for example 30s)
+#   set/soc               payload: number from 0 to 100
+#   set/charge_mosfet     payload: true or false
+#   set/discharge_mosfet  payload: true or false

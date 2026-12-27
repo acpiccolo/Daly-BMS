@@ -1,19 +1,15 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use flexi_logger::{Logger, LoggerHandle};
+use device_daemon_core::service::ServiceAction as CoreServiceAction;
 use log::*;
-use std::{ops::Deref, panic};
+use std::{ops::Deref, panic, path::Path};
 
 mod commandline;
+mod config;
 mod daemon;
 mod mqtt;
 
-fn logging_init(loglevel: LevelFilter) -> LoggerHandle {
-    let log_handle = Logger::try_with_env_or_str(loglevel.as_str())
-        .expect("Cannot init logging")
-        .start()
-        .expect("Cannot start logging");
-
+fn install_panic_hook() {
     panic::set_hook(Box::new(|panic_info| {
         let (filename, line, column) = panic_info
             .location()
@@ -40,7 +36,6 @@ fn logging_init(loglevel: LevelFilter) -> LoggerHandle {
             cause
         );
     }));
-    log_handle
 }
 
 async fn confirm(prompt: &str) -> Result<bool> {
@@ -57,27 +52,53 @@ async fn confirm(prompt: &str) -> Result<bool> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = commandline::CliArgs::parse();
-    let _log_handle = logging_init(args.verbose.log_level_filter());
+    let _log_handle =
+        device_daemon_core::logging::init_flexi_logger(args.verbose.log_level_filter())?;
+    install_panic_hook();
+    let config_path = args.config.clone();
 
-    let device = args.device;
-    let timeout = args.timeout;
-    let delay = args.delay;
-    let retries = args.retries;
+    if let commandline::CliCommands::Service { action } = &args.command {
+        let (core_action, options) = action.as_core_parts();
+        if matches!(core_action, CoreServiceAction::Install) {
+            config::Config::load(&config_path)?;
+        }
+        return device_daemon_core::service_cli::manage_configured_service(
+            core_action,
+            "dalybms",
+            options,
+            Path::new(&config_path),
+            &["daemon", "--output-mode", "mqtt"],
+        );
+    }
+
+    let config = config::Config::load(&config_path)?;
+    let device = config.resolve_device(args.device);
+    let timeout = args.timeout.unwrap_or(config.connection.timeout);
+    let delay = args.delay.unwrap_or(config.connection.delay);
+    let retries = args.retries.unwrap_or(config.connection.serial.retries);
 
     match args.command {
+        commandline::CliCommands::Service { .. } => unreachable!("service handled above"),
         commandline::CliCommands::Daemon {
-            output,
+            output_mode,
             poll_interval,
             metrics,
+            format,
         } => {
+            let output_mode = output_mode.unwrap_or(config.output.mode);
+            let interval = poll_interval.unwrap_or(config.daemon.poll_interval);
+            let metrics = metrics.unwrap_or_else(|| config.daemon.metrics.clone());
+            let format = format.unwrap_or(config.output.format);
             daemon::run(
                 device,
                 timeout,
                 delay,
                 retries,
-                output,
-                poll_interval,
+                output_mode,
+                interval,
                 metrics,
+                format,
+                &config.mqtt,
             )
             .await?;
         }
@@ -325,7 +346,8 @@ async fn main() -> Result<()> {
                     }
                     bms.reset().await?;
                 }
-                commandline::CliCommands::Daemon { .. } => unreachable!(),
+                commandline::CliCommands::Daemon { .. }
+                | commandline::CliCommands::Service { .. } => unreachable!(),
             }
         }
     }

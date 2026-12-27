@@ -19,6 +19,7 @@ required-features = ["bin-dependencies"]
 default = ["bin-dependencies"]
 serialport = ["dep:serialport"]
 tokio-serial-async = [
+    "telemetry",
     "dep:tokio-serial",
     "dep:tokio",
     "tokio/macros",
@@ -26,20 +27,21 @@ tokio-serial-async = [
     "tokio/time",
     "tokio/io-util",
 ]
-serde = ["dep:serde"]
+serde = ["serde/derive"]
+telemetry = ["dep:device-daemon-core"]
 
 bin-dependencies = [
     "dep:anyhow",
+    "dep:device-daemon-core",
+    "telemetry",
     "tokio-serial-async",
     "serde",
     "clap/derive",
     "dep:clap-verbosity-flag",
     "dep:fundu",
-    "dep:flexi_logger",
     "dep:jiff",
     "dep:rumqttc-v4-next",
     "dep:yaml_serde",
-    "dep:serde_json",
     "tokio/io-std",
     "tokio/signal",
 ]
@@ -47,7 +49,7 @@ bin-dependencies = [
 [dependencies]
 thiserror = "2"
 log = { version = "0.4" }
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
 yaml_serde = { version = "0.10", optional = true }
 rumqttc-v4-next = { version = "0.34", optional = true, default-features = false, features = [
     "use-rustls",
@@ -60,9 +62,9 @@ anyhow = { version = "1", optional = true }
 clap = { version = "4", optional = true }
 clap-verbosity-flag = { version = "3", optional = true }
 fundu = { version = "2", features = ["custom"], optional = true }
-flexi_logger = { version = "0.32", optional = true }
 jiff = { version = "1", optional = true }
-serde_json = { version = "1.0", optional = true }
+serde_json = "1.0"
+device-daemon-core = { version = "0.0.2", features = ["service-cli", "logging"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -71,3 +73,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[patch.crates-io]
+device-daemon-core = { path = "../device-daemon-core" }

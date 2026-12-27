@@ -1,9 +1,14 @@
 use anyhow::{bail, Context, Result};
 use dalybms_lib::protocol;
+use dalybms_lib::telemetry::DalyBmsSnapshot;
 use dalybms_lib::tokio_serial_async::DalyBMS;
+use device_daemon_core::{MqttConfig, OutputFormat, OutputMode};
 use log::{error, info, warn};
 use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 use crate::{commandline, mqtt};
 
@@ -78,28 +83,6 @@ impl FetchedData {
             Self::HardwareVersion(value) => {
                 serde_json::to_value(value.to_string()).map_err(Into::into)
             }
-        }
-    }
-
-    fn as_debug_string(&self) -> String {
-        match self {
-            Self::Status(value) => format!("{value:?}"),
-            Self::Soc(value) => format!("{value:?}"),
-            Self::Mosfet(value) => format!("{value:?}"),
-            Self::CellVoltageRange(value) => format!("{value:?}"),
-            Self::TemperatureRange(value) => format!("{value:?}"),
-            Self::CellVoltages(value) => format!("{value:?}"),
-            Self::CellTemperatures(value) => format!("{value:?}"),
-            Self::Balancing(value) => format!("{value:?}"),
-            Self::Errors(value) => format!("{value:?}"),
-            Self::RatedCapacity(value) => format!("{value:?}"),
-            Self::BatteryInfo(value) => format!("{value:?}"),
-            Self::BatteryCode(value) => format!("{value:?}"),
-            Self::BatteryStat(value) => format!("{value:?}"),
-            Self::BmsConfig(value) => format!("{value:?}"),
-            Self::Rtc(value) => format!("{value:?}"),
-            Self::SoftwareVersion(value) => format!("{value:?}"),
-            Self::HardwareVersion(value) => format!("{value:?}"),
         }
     }
 }
@@ -403,17 +386,31 @@ async fn wait_for_next_poll(
     }
 }
 
-fn publish_metrics(publisher: &mqtt::MqttPublisher, fetched: &HashMap<String, FetchedData>) {
-    let mut values = serde_json::Map::new();
+fn metrics_values(fetched: &HashMap<String, FetchedData>) -> DalyBmsSnapshot {
+    let mut metrics = BTreeMap::new();
     for (name, value) in fetched {
         match value.to_json_value() {
             Ok(value) => {
-                values.insert(name.clone(), value);
+                metrics.insert(name.clone(), value);
             }
             Err(error) => error!("Failed to serialize '{name}': {error}"),
         }
     }
-    if let Err(error) = publisher.publish_state(&serde_json::Value::Object(values)) {
+    DalyBmsSnapshot { metrics }
+}
+
+fn publish_metrics(
+    publisher: &mqtt::MqttPublisher,
+    fetched: &HashMap<String, FetchedData>,
+    individual: bool,
+) {
+    let snapshot = metrics_values(fetched);
+    let result = if individual {
+        publisher.publish_individual(&snapshot)
+    } else {
+        publisher.publish_state(&snapshot)
+    };
+    if let Err(error) = result {
         error!("Failed to publish BMS state: {error}");
     }
 }
@@ -423,12 +420,14 @@ pub async fn run(
     timeout: Duration,
     delay: Duration,
     retries: u8,
-    output: commandline::DaemonOutput,
+    output_mode: OutputMode,
     interval: Duration,
     metrics_to_fetch: Vec<String>,
+    format: OutputFormat,
+    mqtt_config: &MqttConfig,
 ) -> Result<()> {
     info!(
-        "Starting daemon mode: output={output:?}, interval={interval:?}, metrics={metrics_to_fetch:?}"
+        "Starting daemon mode: output_mode={output_mode:?}, interval={interval:?}, metrics={metrics_to_fetch:?}"
     );
     if interval.is_zero() {
         bail!("Polling interval must be greater than zero");
@@ -445,16 +444,12 @@ pub async fn run(
         }
     }
 
-    let (mqtt_publisher, mut control_receiver) =
-        if let commandline::DaemonOutput::Mqtt { config_file, .. } = &output {
-            let config = mqtt::MqttConfig::load(config_file)
-                .with_context(|| format!("Failed to open MQTT config file at '{config_file}'"))?;
-            info!("Successfully loaded MQTT config from {config_file}: {config:?}");
-            let (publisher, receiver) = mqtt::MqttPublisher::new(config)?;
-            (Some(publisher), Some(receiver))
-        } else {
-            (None, None)
-        };
+    let (mqtt_publisher, mut control_receiver) = if output_mode == OutputMode::Mqtt {
+        let (publisher, receiver) = mqtt::MqttPublisher::new(mqtt_config.clone())?;
+        (Some(publisher), Some(receiver))
+    } else {
+        (None, None)
+    };
 
     let mut shutdown: ShutdownSignal = Box::pin(tokio::signal::ctrl_c());
     let mut bms = None;
@@ -537,18 +532,22 @@ pub async fn run(
             }
         };
 
-        match &output {
-            commandline::DaemonOutput::Console => {
-                let timestamp = jiff::ZonedDateTime::now().strftime("%+").to_string();
-                println!("--- Data at {timestamp} ---");
-                for (name, value) in &fetched {
-                    println!("{name}: {}", value.as_debug_string());
+        match output_mode {
+            OutputMode::Console => match format {
+                OutputFormat::Json => {
+                    let values = metrics_values(&fetched);
+                    println!("{}", serde_json::to_string_pretty(&values)?);
                 }
-                println!("--------------------------");
-            }
-            commandline::DaemonOutput::Mqtt { .. } => {
+                OutputFormat::Individual => {
+                    let values = metrics_values(&fetched);
+                    for (name, value) in mqtt::individual_values(&values) {
+                        println!("{name}: {value}");
+                    }
+                }
+            },
+            OutputMode::Mqtt => {
                 if let Some(publisher) = &mqtt_publisher {
-                    publish_metrics(publisher, &fetched);
+                    publish_metrics(publisher, &fetched, format == OutputFormat::Individual);
                 }
             }
         }

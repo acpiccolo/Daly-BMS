@@ -1,14 +1,16 @@
 use anyhow::{bail, Context, Result};
+use dalybms_lib::telemetry::{DalyBmsSnapshot, DEVICE_TYPE};
+use device_daemon_core::mqtt::state_envelope;
+use device_daemon_core::MqttConfig;
 use rumqttc::{
     AsyncClient, Event, Incoming, LastWill, MqttOptions, PublishOptions, QoS, Transport,
 };
-use serde::Deserialize;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -16,142 +18,6 @@ use tokio::sync::mpsc;
 pub struct MqttControlMessage {
     pub topic: String,
     pub payload: String,
-}
-
-#[derive(Deserialize, Clone)]
-pub struct MqttConfig {
-    #[serde(default = "MqttConfig::default_host")]
-    host: String,
-    #[serde(default = "MqttConfig::default_port")]
-    port: u16,
-    #[serde(default)]
-    tls: bool,
-    username: Option<String>,
-    password: Option<String>,
-    #[serde(default = "MqttConfig::default_topic")]
-    topic: String,
-    #[serde(default = "MqttConfig::default_client_id")]
-    client_id: String,
-    #[serde(default)]
-    qos: u8,
-    #[serde(default = "MqttConfig::default_keep_alive_secs")]
-    keep_alive_secs: u16,
-    #[serde(default)]
-    allow_control: bool,
-}
-
-impl std::fmt::Debug for MqttConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MqttConfig")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("tls", &self.tls)
-            .field("username", &self.username)
-            .field("password", &self.password.as_ref().map(|_| "********"))
-            .field("topic", &self.topic)
-            .field("client_id", &self.client_id)
-            .field("qos", &self.qos)
-            .field("keep_alive_secs", &self.keep_alive_secs)
-            .field("allow_control", &self.allow_control)
-            .finish()
-    }
-}
-
-impl MqttConfig {
-    fn default_host() -> String {
-        "localhost".into()
-    }
-
-    fn default_port() -> u16 {
-        1883
-    }
-
-    fn default_topic() -> String {
-        "dalybms".into()
-    }
-
-    fn default_client_id() -> String {
-        "dalybms".into()
-    }
-
-    fn default_keep_alive_secs() -> u16 {
-        30
-    }
-
-    pub const DEFAULT_CONFIG_FILE: &str = "mqtt.yaml";
-
-    pub fn load(config_file_path: &str) -> Result<Self> {
-        log::debug!("Loading config file from {config_file_path:?}");
-        let config_file = std::fs::File::open(config_file_path)
-            .with_context(|| format!("Cannot open MQTT config file {config_file_path:?}"))?;
-        let mut config: Self = yaml_serde::from_reader(&config_file)
-            .with_context(|| format!("Cannot read MQTT config from file: {config_file_path:?}"))?;
-
-        if let Ok(value) = std::env::var("MQTT_HOST") {
-            config.host = value;
-        }
-        if let Ok(value) = std::env::var("MQTT_PORT") {
-            config.port = value
-                .parse()
-                .context("MQTT_PORT must be a valid port number")?;
-        }
-        if let Ok(value) = std::env::var("MQTT_TLS") {
-            config.tls = value
-                .parse()
-                .context("MQTT_TLS must be either true or false")?;
-        }
-        if let Ok(value) = std::env::var("MQTT_USERNAME") {
-            config.username = Some(value);
-        }
-        if let Ok(value) = std::env::var("MQTT_PASSWORD") {
-            config.password = Some(value);
-        }
-        if let Ok(value) = std::env::var("MQTT_TOPIC") {
-            config.topic = value;
-        }
-        if let Ok(value) = std::env::var("MQTT_CLIENT_ID") {
-            config.client_id = value;
-        }
-        if let Ok(value) = std::env::var("MQTT_QOS") {
-            config.qos = value.parse().context("MQTT_QOS must be 0, 1, or 2")?;
-        }
-        if let Ok(value) = std::env::var("MQTT_KEEP_ALIVE_SECS") {
-            config.keep_alive_secs = value
-                .parse()
-                .context("MQTT_KEEP_ALIVE_SECS must be a valid number of seconds")?;
-        }
-        if let Ok(value) = std::env::var("MQTT_ALLOW_CONTROL") {
-            config.allow_control = value
-                .parse()
-                .context("MQTT_ALLOW_CONTROL must be either true or false")?;
-        }
-        if config.host.trim().is_empty() {
-            bail!("MQTT host must not be empty");
-        }
-        if config.port == 0 {
-            bail!("MQTT port must be greater than zero");
-        }
-        if config.topic.trim().is_empty()
-            || config.topic.contains('+')
-            || config.topic.contains('#')
-        {
-            bail!("MQTT topic must be non-empty and cannot contain wildcards");
-        }
-        if config.client_id.trim().is_empty() {
-            bail!("MQTT client_id must not be empty");
-        }
-        if config.keep_alive_secs == 0 {
-            bail!("MQTT_KEEP_ALIVE_SECS must be greater than zero");
-        }
-        if config.username.is_none() && config.password.is_some() {
-            bail!("MQTT password requires a username");
-        }
-        if config.qos > 2 {
-            bail!("MQTT QoS must be 0, 1, or 2");
-        }
-
-        Ok(config)
-    }
 }
 
 pub struct MqttPublisher {
@@ -176,7 +42,9 @@ impl MqttPublisher {
             config.client_id.clone(),
             (config.host.as_str(), config.port),
         );
-        options.set_keep_alive(config.keep_alive_secs);
+        let keep_alive_secs = u16::try_from(config.keep_alive.as_secs())
+            .context("MQTT keep-alive must fit in whole seconds")?;
+        options.set_keep_alive(keep_alive_secs);
         options.set_last_will(LastWill::new(
             availability_topic,
             "offline",
@@ -308,8 +176,8 @@ impl MqttPublisher {
         self.publish(&format!("{}/result", self.topic), payload)
     }
 
-    pub fn publish_state(&self, values: &serde_json::Value) -> Result<()> {
-        let payload = state_payload("daly_bms", values)?;
+    pub fn publish_state(&self, snapshot: &DalyBmsSnapshot) -> Result<()> {
+        let payload = state_envelope(DEVICE_TYPE, snapshot)?;
         self.client
             .try_publish(
                 format!("{}/state", self.topic),
@@ -317,6 +185,19 @@ impl MqttPublisher {
                 PublishOptions::new(self.qos).retained(),
             )
             .with_context(|| format!("Failed to queue state for topic {}/state", self.topic))
+    }
+
+    pub fn publish_individual(&self, snapshot: &DalyBmsSnapshot) -> Result<()> {
+        for (name, payload) in individual_values(snapshot) {
+            self.client
+                .try_publish(
+                    format!("{}/{name}", self.topic),
+                    payload,
+                    PublishOptions::new(self.qos).retained(),
+                )
+                .with_context(|| format!("Failed to queue MQTT value for topic {name}"))?;
+        }
+        Ok(())
     }
 
     pub async fn disconnect(self) {
@@ -362,18 +243,37 @@ impl MqttPublisher {
     }
 }
 
-fn state_payload(device: &str, values: &serde_json::Value) -> Result<String> {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("System clock is before the Unix epoch")?
-        .as_millis() as u64;
-    Ok(serde_json::json!({
-        "schema_version": 1,
-        "device": device,
-        "timestamp_unix_ms": timestamp,
-        "values": values,
-    })
-    .to_string())
+pub fn individual_values(snapshot: &DalyBmsSnapshot) -> Vec<(String, String)> {
+    fn flatten(path: &str, value: &serde_json::Value, output: &mut Vec<(String, String)>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                let mut fields = fields.iter().collect::<Vec<_>>();
+                fields.sort_by_key(|(name, _)| *name);
+                for (name, value) in fields {
+                    let path = if path.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{path}/{name}")
+                    };
+                    flatten(&path, value, output);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, value) in items.iter().enumerate() {
+                    flatten(&format!("{path}/{index}"), value, output);
+                }
+            }
+            serde_json::Value::Null => {}
+            serde_json::Value::String(value) => output.push((path.to_owned(), value.clone())),
+            value => output.push((path.to_owned(), value.to_string())),
+        }
+    }
+
+    let mut output = Vec::new();
+    for (name, value) in &snapshot.metrics {
+        flatten(name, value, &mut output);
+    }
+    output
 }
 
 fn publish_retained(client: &AsyncClient, topic: &str, payload: &str) {
@@ -443,27 +343,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mqtt_config_uses_shared_defaults() {
-        let config: MqttConfig = yaml_serde::from_str("").unwrap();
-        assert_eq!(config.host, "localhost");
-        assert_eq!(config.port, 1883);
-        assert!(!config.tls);
-        assert_eq!(config.topic, "dalybms");
-        assert_eq!(config.client_id, "dalybms");
-        assert_eq!(config.qos, 0);
-        assert_eq!(config.keep_alive_secs, 30);
-    }
-
-    #[test]
     fn state_payload_uses_shared_envelope() {
-        let payload = state_payload(
-            "daly_bms",
-            &serde_json::json!({"soc": {"soc_percent": 87.5}}),
-        )
-        .unwrap();
+        let snapshot: DalyBmsSnapshot =
+            serde_json::from_value(serde_json::json!({"soc": {"soc_percent": 87.5}})).unwrap();
+        let payload = state_envelope(DEVICE_TYPE, &snapshot).unwrap();
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["schema_version"], 1);
-        assert_eq!(value["device"], "daly_bms");
+        assert!(value.get("schema_version").is_none());
+        assert_eq!(value["device"], DEVICE_TYPE);
         assert!(value["timestamp_unix_ms"].is_u64());
         assert_eq!(value["values"]["soc"]["soc_percent"], 87.5);
     }
