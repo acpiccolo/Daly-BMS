@@ -1,16 +1,20 @@
 use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
 use dalybms_lib::protocol;
 use dalybms_lib::telemetry::DalyBmsSnapshot;
 use dalybms_lib::tokio_serial_async::DalyBMS;
-use device_daemon_core::{MqttConfig, OutputFormat, OutputMode};
-use log::{error, info, warn};
-use serde_json::json;
+use device_daemon_core::{
+    mqtt::{MqttClient, MqttControlMessage},
+    validate_poll_interval, CommandEffect, ConsoleOutput, DaemonConfig as CoreDaemonConfig, Device,
+    EitherOutput, MqttConfig, OutputFormat, OutputMode,
+};
+use log::info;
 use std::{
     collections::{BTreeMap, HashMap},
     time::Duration,
 };
 
-use crate::{commandline, mqtt};
+use crate::mqtt;
 
 const ALL_METRICS: &[&str] = &[
     "status",
@@ -31,12 +35,6 @@ const ALL_METRICS: &[&str] = &[
     "software-version",
     "hardware-version",
 ];
-
-const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
-const RECONNECT_BACKOFF_FACTOR: u32 = 2;
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
-const MIN_CONTROL_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug)]
 enum FetchedData {
@@ -87,7 +85,7 @@ impl FetchedData {
     }
 }
 
-pub async fn connect_bms(
+pub async fn connect_context(
     device: &str,
     timeout: Duration,
     delay: Duration,
@@ -159,231 +157,26 @@ async fn fetch_metrics(
     Ok(fetched)
 }
 
-enum ControlAction {
-    PollNow,
-    SetInterval(Duration),
-    SetSoc(f32),
-    SetChargeMosfet(bool),
-    SetDischargeMosfet(bool),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ControlFlow {
-    Continue,
-    PollNow,
-    Reconnect,
-}
-
-enum WaitOutcome {
-    Elapsed,
-    PollNow,
-    Shutdown,
-}
-
-fn parse_control_message(
-    base_topic: &str,
-    message: &mqtt::MqttControlMessage,
-) -> Result<(String, ControlAction)> {
-    let prefix = format!("{base_topic}/set/");
-    let command = message
-        .topic
-        .strip_prefix(&prefix)
-        .with_context(|| format!("Unexpected control topic '{}'", message.topic))?;
-    let payload = message.payload.trim();
-    let action = match command {
-        "poll" if payload == "now" => ControlAction::PollNow,
-        "interval" => {
-            let interval = commandline::parse_duration(payload)
-                .map_err(anyhow::Error::msg)
-                .context("Invalid interval duration")?;
-            if !(MIN_CONTROL_INTERVAL..=MAX_CONTROL_INTERVAL).contains(&interval) {
-                bail!("Interval must be between 1s and 1h");
-            }
-            ControlAction::SetInterval(interval)
-        }
-        "soc" => {
-            let soc = payload.parse::<f32>().context("SOC must be a number")?;
-            if !soc.is_finite() || !(0.0..=100.0).contains(&soc) {
-                bail!("SOC must be between 0 and 100");
-            }
-            ControlAction::SetSoc(soc)
-        }
-        "charge_mosfet" => ControlAction::SetChargeMosfet(
-            payload
-                .parse::<bool>()
-                .context("Charge MOSFET payload must be true or false")?,
-        ),
-        "discharge_mosfet" => ControlAction::SetDischargeMosfet(
-            payload
-                .parse::<bool>()
-                .context("Discharge MOSFET payload must be true or false")?,
-        ),
-        "poll" => bail!("Poll payload must be 'now'"),
-        _ => bail!("Unsupported MQTT control command '{command}'"),
-    };
-    Ok((command.to_owned(), action))
-}
-
-async fn handle_control_message(
-    message: mqtt::MqttControlMessage,
-    base_topic: &str,
-    bms: &mut Option<DalyBMS>,
-    interval: &mut Duration,
-    publisher: &mqtt::MqttPublisher,
-) -> ControlFlow {
-    let mut flow = ControlFlow::Continue;
-    let (command, result) = match parse_control_message(base_topic, &message) {
-        Err(error) => (message.topic.clone(), Err(error.to_string())),
-        Ok((command, ControlAction::PollNow)) => {
-            flow = ControlFlow::PollNow;
-            (command, Ok("Measurement requested".to_owned()))
-        }
-        Ok((command, ControlAction::SetInterval(value))) => {
-            *interval = value;
-            (command, Ok(format!("Polling interval set to {value:?}")))
-        }
-        Ok((command, action)) => {
-            let result = match bms.as_mut() {
-                Some(connection) => match action {
-                    ControlAction::SetSoc(value) => connection
-                        .set_soc(value)
-                        .await
-                        .map(|()| format!("SOC set to {value}%"))
-                        .map_err(|error| error.to_string()),
-                    ControlAction::SetChargeMosfet(enable) => connection
-                        .set_charge_mosfet(enable)
-                        .await
-                        .map(|()| format!("Charge MOSFET set to {enable}"))
-                        .map_err(|error| error.to_string()),
-                    ControlAction::SetDischargeMosfet(enable) => connection
-                        .set_discharge_mosfet(enable)
-                        .await
-                        .map(|()| format!("Discharge MOSFET set to {enable}"))
-                        .map_err(|error| error.to_string()),
-                    ControlAction::PollNow | ControlAction::SetInterval(_) => unreachable!(),
-                },
-                None => Err("BMS is unavailable".to_owned()),
-            };
-            if result.is_ok() {
-                publisher.set_device_availability(Some(true));
-            } else if bms.is_some() {
-                *bms = None;
-                publisher.set_device_availability(Some(false));
-                flow = ControlFlow::Reconnect;
-            }
-            (command, result)
-        }
-    };
-    let response = json!({
-        "command": command,
-        "status": if result.is_ok() { "ok" } else { "error" },
-        "message": result.unwrap_or_else(|error| error),
-    })
-    .to_string();
-    if let Err(error) = publisher.publish_control_result(&response) {
-        error!("Failed to publish MQTT control result: {error}");
+fn resolve_metrics(metrics: &[String]) -> Result<Vec<String>> {
+    if metrics.is_empty() {
+        bail!("daemon.metrics must contain at least one metric");
     }
-    flow
-}
-
-async fn receive_control_message(
-    receiver: &mut Option<tokio::sync::mpsc::Receiver<mqtt::MqttControlMessage>>,
-) -> Option<mqtt::MqttControlMessage> {
-    match receiver {
-        Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
+    if metrics.iter().any(|metric| metric == "all") {
+        return Ok(ALL_METRICS
+            .iter()
+            .map(|metric| (*metric).to_owned())
+            .collect());
     }
-}
-
-type ShutdownSignal =
-    std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
-
-async fn wait_for_retry(
-    delay: Duration,
-    shutdown: &mut ShutdownSignal,
-    control_receiver: &mut Option<tokio::sync::mpsc::Receiver<mqtt::MqttControlMessage>>,
-    bms: &mut Option<DalyBMS>,
-    interval: &mut Duration,
-    publisher: Option<&mqtt::MqttPublisher>,
-) -> WaitOutcome {
-    let timer = tokio::time::sleep(delay);
-    tokio::pin!(timer);
-    loop {
-        tokio::select! {
-            signal = shutdown.as_mut() => {
-                if let Err(error) = signal {
-                    warn!("Failed to listen for Ctrl-C: {error}");
-                }
-                return WaitOutcome::Shutdown;
-            }
-            _ = &mut timer => return WaitOutcome::Elapsed,
-            message = receive_control_message(control_receiver) => {
-                match message {
-                    Some(message) => {
-                        if let Some(publisher) = publisher {
-                            let flow = handle_control_message(
-                                message,
-                                publisher.topic(),
-                                bms,
-                                interval,
-                                publisher,
-                            ).await;
-                            if flow != ControlFlow::Continue {
-                                return WaitOutcome::PollNow;
-                            }
-                        }
-                    }
-                    None => *control_receiver = None,
-                }
-            }
+    for metric in metrics {
+        if !ALL_METRICS.contains(&metric.as_str()) {
+            bail!(
+                "Unknown metric name '{}'. Valid metrics are: {:?}, or 'all'.",
+                metric,
+                ALL_METRICS
+            );
         }
     }
-}
-
-async fn wait_for_next_poll(
-    interval: &mut Duration,
-    shutdown: &mut ShutdownSignal,
-    control_receiver: &mut Option<tokio::sync::mpsc::Receiver<mqtt::MqttControlMessage>>,
-    bms: &mut Option<DalyBMS>,
-    publisher: Option<&mqtt::MqttPublisher>,
-) -> WaitOutcome {
-    let timer = tokio::time::sleep(*interval);
-    tokio::pin!(timer);
-    loop {
-        tokio::select! {
-            signal = shutdown.as_mut() => {
-                if let Err(error) = signal {
-                    warn!("Failed to listen for Ctrl-C: {error}");
-                }
-                return WaitOutcome::Shutdown;
-            }
-            _ = &mut timer => return WaitOutcome::Elapsed,
-            message = receive_control_message(control_receiver) => {
-                match message {
-                    Some(message) => {
-                        if let Some(publisher) = publisher {
-                            let flow = handle_control_message(
-                                message,
-                                publisher.topic(),
-                                bms,
-                                interval,
-                                publisher,
-                            ).await;
-                            match flow {
-                                ControlFlow::Continue => {
-                                    timer.as_mut().reset(tokio::time::Instant::now() + *interval);
-                                }
-                                ControlFlow::PollNow | ControlFlow::Reconnect => {
-                                    return WaitOutcome::PollNow;
-                                }
-                            }
-                        }
-                    }
-                    None => *control_receiver = None,
-                }
-            }
-        }
-    }
+    Ok(metrics.to_vec())
 }
 
 fn metrics_values(fetched: &HashMap<String, FetchedData>) -> DalyBmsSnapshot {
@@ -393,25 +186,79 @@ fn metrics_values(fetched: &HashMap<String, FetchedData>) -> DalyBmsSnapshot {
             Ok(value) => {
                 metrics.insert(name.clone(), value);
             }
-            Err(error) => error!("Failed to serialize '{name}': {error}"),
+            Err(error) => log::error!("Failed to serialize '{name}': {error}"),
         }
     }
     DalyBmsSnapshot { metrics }
 }
 
-fn publish_metrics(
-    publisher: &mqtt::MqttPublisher,
-    fetched: &HashMap<String, FetchedData>,
-    individual: bool,
-) {
-    let snapshot = metrics_values(fetched);
-    let result = if individual {
-        publisher.publish_individual(&snapshot)
-    } else {
-        publisher.publish_state(&snapshot)
-    };
-    if let Err(error) = result {
-        error!("Failed to publish BMS state: {error}");
+struct DalyDevice {
+    device: String,
+    timeout: Duration,
+    delay: Duration,
+    retries: u8,
+    metrics: Vec<String>,
+    client: Option<DalyBMS>,
+    mqtt_client: Option<MqttClient>,
+    allow_control: bool,
+    allow_daemon_control: bool,
+    poll_interval: Duration,
+}
+
+#[async_trait]
+impl Device<MqttControlMessage> for DalyDevice {
+    type Snapshot = DalyBmsSnapshot;
+
+    async fn connect(&mut self) -> Result<()> {
+        self.client = Some(
+            connect_context(&self.device, self.timeout, self.delay, self.retries)
+                .await
+                .context("Failed to connect to Daly BMS")?,
+        );
+        if let Some(mqtt) = &self.mqtt_client {
+            if let Err(error) = mqtt
+                .publish_daemon_poll_interval(self.poll_interval.as_secs())
+                .await
+            {
+                log::warn!("Failed to publish daemon poll interval: {error:#}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn poll(&mut self) -> Result<Self::Snapshot> {
+        let client = self
+            .client
+            .as_mut()
+            .context("Daly BMS client is not connected")?;
+        let fetched = fetch_metrics(client, &self.metrics)
+            .await
+            .context("Failed to fetch Daly BMS metrics")?;
+        Ok(metrics_values(&fetched))
+    }
+
+    async fn handle_command(
+        &mut self,
+        command: MqttControlMessage,
+        connected: bool,
+    ) -> Result<CommandEffect> {
+        let Some(mqtt) = self.mqtt_client.clone() else {
+            return Ok(CommandEffect::Continue);
+        };
+        mqtt::handle_command(
+            &mqtt,
+            &mut self.client,
+            command,
+            connected,
+            self.allow_control,
+            self.allow_daemon_control,
+            &mut self.poll_interval,
+        )
+        .await
+    }
+
+    fn poll_interval(&self) -> Option<Duration> {
+        Some(self.poll_interval)
     }
 }
 
@@ -426,189 +273,59 @@ pub async fn run(
     format: OutputFormat,
     mqtt_config: &MqttConfig,
 ) -> Result<()> {
+    validate_poll_interval(interval, "poll_interval")?;
+    let metrics = resolve_metrics(&metrics_to_fetch)?;
     info!(
-        "Starting daemon mode: output_mode={output_mode:?}, interval={interval:?}, metrics={metrics_to_fetch:?}"
+        "Starting daemon mode: output_mode={output_mode:?}, interval={interval:?}, metrics={metrics:?}"
     );
-    if interval.is_zero() {
-        bail!("Polling interval must be greater than zero");
-    }
-    if !metrics_to_fetch.iter().any(|metric| metric == "all") {
-        for metric in &metrics_to_fetch {
-            if !ALL_METRICS.contains(&metric.as_str()) {
-                bail!(
-                    "Unknown metric name '{}'. Valid metrics are: {:?}, or 'all'.",
-                    metric,
-                    ALL_METRICS
-                );
-            }
-        }
-    }
 
-    let (mqtt_publisher, mut control_receiver) = if output_mode == OutputMode::Mqtt {
-        let (publisher, receiver) = mqtt::MqttPublisher::new(mqtt_config.clone())?;
-        (Some(publisher), Some(receiver))
-    } else {
-        (None, None)
+    let (output, mqtt_client, commands) = match output_mode {
+        OutputMode::Console => (EitherOutput::First(ConsoleOutput::new(format)), None, None),
+        OutputMode::Mqtt => {
+            let setup = mqtt::setup(mqtt_config, format)?;
+            (
+                EitherOutput::Second(setup.output),
+                Some(setup.client),
+                setup.commands,
+            )
+        }
     };
 
-    let mut shutdown: ShutdownSignal = Box::pin(tokio::signal::ctrl_c());
-    let mut bms = None;
-    let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
-    let mut interval = interval;
-    'daemon: loop {
-        if bms.is_none() {
-            match connect_bms(&device, timeout, delay, retries).await {
-                Ok(connection) => {
-                    info!("Connected to BMS on {device}");
-                    bms = Some(connection);
-                }
-                Err(error) => {
-                    warn!("Cannot connect to BMS on {device}: {error:#}");
-                    if let Some(publisher) = &mqtt_publisher {
-                        publisher.set_device_availability(Some(false));
-                    }
-                    match wait_for_retry(
-                        reconnect_delay,
-                        &mut shutdown,
-                        &mut control_receiver,
-                        &mut bms,
-                        &mut interval,
-                        mqtt_publisher.as_ref(),
-                    )
-                    .await
-                    {
-                        WaitOutcome::Shutdown => break 'daemon,
-                        WaitOutcome::Elapsed => {
-                            reconnect_delay = (reconnect_delay * RECONNECT_BACKOFF_FACTOR)
-                                .min(MAX_RECONNECT_DELAY);
-                        }
-                        WaitOutcome::PollNow => {}
-                    }
-                    continue;
-                }
-            }
-        }
-
-        let metrics = if metrics_to_fetch.iter().any(|metric| metric == "all") {
-            ALL_METRICS
-                .iter()
-                .map(|metric| (*metric).to_owned())
-                .collect()
-        } else {
-            metrics_to_fetch.clone()
-        };
-        let fetched = match fetch_metrics(bms.as_mut().expect("BMS connected"), &metrics).await {
-            Ok(fetched) => {
-                reconnect_delay = INITIAL_RECONNECT_DELAY;
-                if let Some(publisher) = &mqtt_publisher {
-                    publisher.set_device_availability(Some(true));
-                }
-                fetched
-            }
-            Err(error) => {
-                error!("Error fetching BMS metrics: {error:#}");
-                bms = None;
-                if let Some(publisher) = &mqtt_publisher {
-                    publisher.set_device_availability(Some(false));
-                }
-                match wait_for_retry(
-                    reconnect_delay,
-                    &mut shutdown,
-                    &mut control_receiver,
-                    &mut bms,
-                    &mut interval,
-                    mqtt_publisher.as_ref(),
-                )
-                .await
-                {
-                    WaitOutcome::Shutdown => break 'daemon,
-                    WaitOutcome::Elapsed => {
-                        reconnect_delay =
-                            (reconnect_delay * RECONNECT_BACKOFF_FACTOR).min(MAX_RECONNECT_DELAY);
-                    }
-                    WaitOutcome::PollNow => {}
-                }
-                continue;
-            }
-        };
-
-        match output_mode {
-            OutputMode::Console => match format {
-                OutputFormat::Json => {
-                    let values = metrics_values(&fetched);
-                    println!("{}", serde_json::to_string_pretty(&values)?);
-                }
-                OutputFormat::Individual => {
-                    let values = metrics_values(&fetched);
-                    for (name, value) in mqtt::individual_values(&values) {
-                        println!("{name}: {value}");
-                    }
-                }
-            },
-            OutputMode::Mqtt => {
-                if let Some(publisher) = &mqtt_publisher {
-                    publish_metrics(publisher, &fetched, format == OutputFormat::Individual);
-                }
-            }
-        }
-
-        match wait_for_next_poll(
-            &mut interval,
-            &mut shutdown,
-            &mut control_receiver,
-            &mut bms,
-            mqtt_publisher.as_ref(),
-        )
-        .await
-        {
-            WaitOutcome::Shutdown => break 'daemon,
-            WaitOutcome::Elapsed | WaitOutcome::PollNow => {}
-        }
-    }
-
-    if let Some(publisher) = mqtt_publisher {
-        publisher.disconnect().await;
-    }
-    info!("Daemon stopped cleanly.");
-    Ok(())
+    let device = DalyDevice {
+        device,
+        timeout,
+        delay,
+        retries,
+        metrics,
+        client: None,
+        mqtt_client,
+        allow_control: mqtt_config.allow_control,
+        allow_daemon_control: mqtt_config.allow_daemon_control,
+        poll_interval: interval,
+    };
+    device_daemon_core::run(
+        device,
+        output,
+        commands,
+        CoreDaemonConfig {
+            poll_interval: interval,
+            operation_timeout: Some(timeout),
+            ..CoreDaemonConfig::default()
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn control(topic: &str, payload: &str) -> mqtt::MqttControlMessage {
-        mqtt::MqttControlMessage {
-            topic: format!("dalybms/set/{topic}"),
-            payload: payload.to_owned(),
-        }
-    }
-
     #[test]
-    fn control_poll_requires_now_payload() {
-        assert!(matches!(
-            parse_control_message("dalybms", &control("poll", "now")),
-            Ok((command, ControlAction::PollNow)) if command == "poll"
-        ));
-        assert!(parse_control_message("dalybms", &control("poll", "later")).is_err());
-    }
-
-    #[test]
-    fn control_interval_enforces_bounds() {
-        assert!(parse_control_message("dalybms", &control("interval", "1s")).is_ok());
-        assert!(parse_control_message("dalybms", &control("interval", "1h")).is_ok());
-        assert!(parse_control_message("dalybms", &control("interval", "999ms")).is_err());
-        assert!(parse_control_message("dalybms", &control("interval", "3601s")).is_err());
-    }
-
-    #[test]
-    fn control_soc_and_mosfet_payloads_are_validated() {
-        assert!(parse_control_message("dalybms", &control("soc", "0")).is_ok());
-        assert!(parse_control_message("dalybms", &control("soc", "100")).is_ok());
-        assert!(parse_control_message("dalybms", &control("soc", "100.1")).is_err());
-        assert!(parse_control_message("dalybms", &control("soc", "NaN")).is_err());
-        assert!(parse_control_message("dalybms", &control("charge_mosfet", "false")).is_ok());
-        assert!(parse_control_message("dalybms", &control("discharge_mosfet", "true")).is_ok());
-        assert!(parse_control_message("dalybms", &control("reset", "true")).is_err());
+    fn resolves_all_metrics_and_rejects_unknown_names() {
+        let all = resolve_metrics(&["all".to_owned()]).unwrap();
+        assert_eq!(all.len(), ALL_METRICS.len());
+        assert!(resolve_metrics(&["soc".to_owned()]).is_ok());
+        assert!(resolve_metrics(&["unknown".to_owned()]).is_err());
+        assert!(resolve_metrics(&[]).is_err());
     }
 }

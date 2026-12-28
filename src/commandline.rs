@@ -1,48 +1,30 @@
 use crate::config::DEFAULT_CONFIG_FILE;
 use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
+pub use device_daemon_core::duration::parse_duration;
 pub use device_daemon_core::service_cli::ServiceAction;
 pub use device_daemon_core::{OutputFormat, OutputMode};
-use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
-static DURATION_PARSER: std::sync::LazyLock<CustomDurationParser<'static>> =
-    std::sync::LazyLock::new(|| {
-        CustomDurationParser::builder()
-            .time_units(&[
-                CustomTimeUnit::with_default(NanoSecond, &["ns", "nsec", "nanos"]),
-                CustomTimeUnit::with_default(MicroSecond, &["us", "µs", "usec"]),
-                CustomTimeUnit::with_default(MilliSecond, &["ms", "msec", "millis"]),
-                CustomTimeUnit::with_default(Second, &["s", "sec", "secs", "second", "seconds"]),
-                CustomTimeUnit::with_default(Minute, &["m", "min", "mins", "minute", "minutes"]),
-                CustomTimeUnit::with_default(Hour, &["h", "hr", "hrs", "hour", "hours"]),
-                CustomTimeUnit::with_default(Day, &["d", "day", "days"]),
-                CustomTimeUnit::with_default(Week, &["w", "week", "weeks", "wk", "wks"]),
-                CustomTimeUnit::new(
-                    Second,
-                    &["months", "month", "M"],
-                    Some(Multiplier(2_630_016, 0)),
-                ),
-                CustomTimeUnit::new(
-                    Second,
-                    &["years", "year", "yr", "yrs", "y"],
-                    Some(Multiplier(31_557_600, 0)),
-                ),
-            ])
-            .allow_time_unit_delimiter()
-            .parse_multiple(None)
-            .build()
-    });
-
-pub fn parse_duration(s: &str) -> Result<Duration, String> {
-    let parsed = DURATION_PARSER
-        .parse(s)
-        .map_err(|error| error.to_string())?;
-    Duration::try_from(parsed).map_err(|error| error.to_string())
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum Connection {
+    /// Connect via serial (Daly BMS UART/RS485).
+    Serial {
+        /// Serial port device path; defaults to config.yml.
+        #[arg(short, long)]
+        device: Option<String>,
+        #[command(subcommand)]
+        command: Option<Commands>,
+    },
+    /// Manage an operating-system service for this configuration.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum CliCommands {
+pub enum Commands {
     /// Show general BMS status: cell count, temperature sensors, charger/load status, cycles
     Status,
     /// Show total voltage, current, and State of Charge (SOC)
@@ -123,11 +105,6 @@ pub enum CliCommands {
         #[clap(long, short, use_value_delimiter = true)]
         metrics: Option<Vec<String>>,
     },
-    /// Manage an operating-system service for this configuration.
-    Service {
-        #[command(subcommand)]
-        action: ServiceAction,
-    },
 }
 
 const fn about_text() -> &'static str {
@@ -136,20 +113,21 @@ const fn about_text() -> &'static str {
 
 #[derive(Parser, Debug)]
 #[command(version, about=about_text(), long_about = None)]
-pub struct CliArgs {
+pub struct Args {
     /// Path to the combined YAML configuration file.
     #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_FILE)]
-    pub config: String,
+    pub config: PathBuf,
 
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,
 
-    /// Serial port device path; defaults to config.yml.
-    #[arg(short, long)]
-    pub device: Option<String>,
+    /// Print console output as text; this does not change the MQTT output format.
+    #[arg(long, default_value = "false", global = true)]
+    pub no_json: bool,
 
+    /// Optional connection and operation overrides; omitted values use config.yml.
     #[command(subcommand)]
-    pub command: CliCommands,
+    pub connection: Option<Connection>,
 
     // Some BMS (e.g. the Daly active balancer) start replying to a cell voltages request only after ~300ms
     /// Timeout for serial I/O operations; defaults to config.yml.
@@ -192,10 +170,10 @@ mod tests {
     fn service_status_defaults_to_system_scope_without_a_name() {
         use device_daemon_core::service_cli::ServiceScope;
 
-        let args = CliArgs::try_parse_from(["dalybms", "service", "status"]).unwrap();
-        let CliCommands::Service {
+        let args = Args::try_parse_from(["dalybms", "service", "status"]).unwrap();
+        let Some(Connection::Service {
             action: ServiceAction::Status(options),
-        } = args.command
+        }) = args.connection
         else {
             panic!("expected service status command");
         };

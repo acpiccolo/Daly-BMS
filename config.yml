@@ -3,9 +3,9 @@
 connection:
   # Daly BMS uses a serial RS485/UART interface.
   mode: serial
-  # Serial operation timeout; must be greater than zero.
+  # Operation timeout; must be greater than zero.
   timeout: 1s
-  # Delay between multiple commands; serial mode enforces the protocol minimum.
+  # Delay between requests. Serial mode enforces the protocol minimum.
   delay: 15ms
   serial:
     # Without an override, Linux uses /dev/ttyUSB0 and Windows uses COM1.
@@ -26,7 +26,7 @@ daemon:
 output:
   # Daemon output destination: "console" or "mqtt".
   mode: console
-  # Output encoding: "json" or individual values/topics.
+  # Output encoding: "json" or "individual" values/topics.
   format: json
 
 mqtt:
@@ -47,15 +47,24 @@ mqtt:
   qos: 0
   # Keep-alive; valid range: whole seconds from 1s to 65535s.
   keep_alive: 30s
-  # Permit MQTT remote control commands on <topic>/set/#.
+  # Permit daemon interval/read-now commands.
+  allow_daemon_control: false
+  # Permit device commands under <topic>/command/device/.
   allow_control: false
+
+# MQTT topics:
+# - <topic>/daemon_state and <topic>/device_state: retained availability.
+# - <topic>/telemetry: retained JSON state; individual format publishes leaves
+#   below <topic>/telemetry/.
+# - <topic>/command/daemon/: poll interval and immediate-read commands when
+#   allow_daemon_control is enabled.
+# - <topic>/command/device/: soc, charge_mosfet, and discharge_mosfet commands
+#   when allow_control is enabled.
+# - <topic>/command/result: result for accepted or rejected commands.
 
 # MQTT settings can also be overridden with MQTT_HOST, MQTT_PORT, MQTT_TLS,
 # MQTT_USERNAME, MQTT_PASSWORD, MQTT_TOPIC, MQTT_CLIENT_ID, MQTT_QOS,
-# MQTT_KEEP_ALIVE, MQTT_KEEP_ALIVE_SECS, and MQTT_ALLOW_CONTROL.
-# Remote control commands:
-#   set/poll              payload: now
-#   set/interval          payload: duration from 1s through 1h (for example 30s)
-#   set/soc               payload: number from 0 to 100
-#   set/charge_mosfet     payload: true or false
-#   set/discharge_mosfet  payload: true or false
+# MQTT_KEEP_ALIVE, MQTT_KEEP_ALIVE_SECS, MQTT_ALLOW_CONTROL, and
+# MQTT_ALLOW_DAEMON_CONTROL.
+# Services use the saved config file and do not inherit the environment of the
+# shell that installed them.

@@ -1,6 +1,8 @@
-use anyhow::{bail, Context, Result};
-use device_daemon_core::{duration::deserialize_duration, validate_poll_interval, MqttConfig};
-pub use device_daemon_core::{OutputFormat, OutputMode};
+use anyhow::{bail, Result};
+pub use device_daemon_core::config::{ConnectionMode, OutputConfig};
+use device_daemon_core::{
+    config::load_yaml_config, duration::deserialize_duration, validate_poll_interval, MqttConfig,
+};
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
 
@@ -17,12 +19,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        log::info!("Loading configuration from {}", path.display());
-        let contents = std::fs::read_to_string(path)
-            .with_context(|| format!("Cannot read configuration file {}", path.display()))?;
-        let mut config: Self = yaml_serde::from_str(&contents)
-            .with_context(|| format!("Cannot parse configuration file {}", path.display()))?;
+        let mut config: Self = load_yaml_config(path)?;
         config.mqtt.apply_env_overrides()?;
         config.validate()?;
         Ok(config)
@@ -34,11 +31,7 @@ impl Config {
         if self.daemon.metrics.is_empty() {
             bail!("daemon.metrics must contain at least one metric");
         }
-        self.mqtt.validate()?;
-        if self.mqtt.allow_daemon_control {
-            bail!("MQTT daemon control is not supported for Daly BMS");
-        }
-        Ok(())
+        self.mqtt.validate()
     }
 
     pub fn resolve_device(&self, cli_device: Option<String>) -> String {
@@ -70,6 +63,9 @@ impl Default for ConnectionConfig {
 
 impl ConnectionConfig {
     fn validate(&self) -> Result<()> {
+        if self.mode != ConnectionMode::Serial {
+            bail!("connection.mode must be serial for Daly BMS");
+        }
         if self.timeout.is_zero() {
             bail!("connection.timeout must be greater than zero");
         }
@@ -81,13 +77,6 @@ impl ConnectionConfig {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionMode {
-    #[default]
-    Serial,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -127,25 +116,10 @@ impl Default for DaemonConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OutputConfig {
-    pub mode: OutputMode,
-    pub format: OutputFormat,
-}
-
-impl Default for OutputConfig {
-    fn default() -> Self {
-        Self {
-            mode: OutputMode::Console,
-            format: OutputFormat::Json,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use device_daemon_core::{OutputFormat, OutputMode};
 
     #[test]
     fn parses_combined_configuration_and_defaults() {
@@ -199,7 +173,7 @@ mqtt:
         assert!(config.validate().is_err());
         config.daemon.metrics = vec!["status".to_owned()];
         config.mqtt.allow_daemon_control = true;
-        assert!(config.validate().is_err());
+        assert!(config.validate().is_ok());
     }
 
     #[test]
